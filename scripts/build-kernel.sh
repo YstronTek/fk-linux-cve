@@ -43,20 +43,48 @@ make -j"$jobs" bindeb-pkg
 # --nodeps: the RPM database on Debian is empty, so BuildRequires never match.
 # --build-in-place --buildroot: rpm >= 4.20 runs %install in a per-package
 # subdirectory; older kernel specs (e.g. 5.10) use paths relative to srctree.
-make -j"$jobs" binrpm-pkg \
-  RPMOPTS="--nodeps --build-in-place --buildroot=$work_dir/rpmroot"
+rpmopts="--nodeps --build-in-place --buildroot=$work_dir/rpmroot"
+# RPM output dir: <srctree>/rpmbuild since 6.x, ~/rpmbuild on older trees.
+rpm_dirs=("$src_dir/rpmbuild/RPMS" "$HOME/rpmbuild/RPMS")
+collect_rpms() {
+  local rpm_dir
+  for rpm_dir in "${rpm_dirs[@]}"; do
+    if [[ -d $rpm_dir ]]; then
+      find "$rpm_dir" -name '*.rpm' -exec cp -t "$out_dir" {} +
+      rm -rf "$rpm_dir"
+    fi
+  done
+}
+make -j"$jobs" binrpm-pkg RPMOPTS="$rpmopts"
+collect_rpms
+
+# EL8 variant: dist tag .el8 and xz payload (EL8's rpm 4.14 predates the
+# zstd default of newer rpm). Specs without %{?dist} in Release (older trees)
+# only get the .el8 suffix in the file name.
+el8opts="--define 'dist .el8' --define '_binary_payload w9.xzdio'"
+if ! grep -qF '%{?dist}' scripts/package/kernel.spec 2>/dev/null; then
+  el8opts+=" --define '_rpmfilename %{ARCH}/%{NAME}-%{VERSION}-%{RELEASE}.el8.%{ARCH}.rpm'"
+fi
+# EL8 hosts keep these tools under sbin, not where upstream scriptlets
+# hardcode them (/usr/bin/kernel-install, ...): resolve via the scriptlet PATH
+# (/sbin:/bin:/usr/sbin:/usr/bin), falling back to the original path.
+# mkspec (older trees) emits the spec from an unquoted heredoc, so escape $.
+tools='kernel-install|depmod|installkernel|new-kernel-pkg|update-bootloader'
+for spec_src in scripts/package/kernel.spec scripts/package/mkspec; do
+  [[ -f $spec_src ]] || continue
+  esc=''
+  [[ $spec_src == */mkspec ]] && esc='\\'
+  sed -i -E 's#(/usr)?/s?bin/('"$tools"')\b#'"$esc"'$(command -v \2 || echo &)#g' "$spec_src"
+done
+make -j"$jobs" binrpm-pkg RPMOPTS="$rpmopts $el8opts"
+collect_rpms
 
 cp "$work_dir"/*.deb "$out_dir"/
-# RPM output dir: <srctree>/rpmbuild since 6.x, ~/rpmbuild on older trees.
-for rpm_dir in "$src_dir/rpmbuild/RPMS" "$HOME/rpmbuild/RPMS"; do
-  if [[ -d $rpm_dir ]]; then
-    find "$rpm_dir" -name '*.rpm' -exec cp -t "$out_dir" {} +
-  fi
-done
 cp .config "$out_dir/config-$krelease"
 
 cd "$out_dir"
 compgen -G '*.deb' >/dev/null || { echo "no .deb produced" >&2; exit 1; }
 compgen -G '*.rpm' >/dev/null || { echo "no .rpm produced" >&2; exit 1; }
+compgen -G '*.el8.*.rpm' >/dev/null || { echo "no el8 .rpm produced" >&2; exit 1; }
 sha256sum -- *.deb *.rpm "config-$krelease" >SHA256SUMS
 cat SHA256SUMS

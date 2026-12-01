@@ -7,7 +7,7 @@ Daily GitHub Actions build of the latest kernel.org kernels as `.deb` and `.rpm`
 `.github/workflows/kernel-build.yml` runs daily (01:30 UTC) and on manual dispatch:
 
 1. **check** — `scripts/check-releases.sh` reads <https://www.kernel.org/releases.json>, takes every `mainline`, `stable` and `longterm` entry that is not EOL, and drops versions that already have a published release tagged `v<version>`. Already-built versions are never recompiled.
-2. **build** — one matrix job per remaining version: `scripts/install-build-deps.sh`, then `scripts/build-kernel.sh` (`make bindeb-pkg` + `make binrpm-pkg`), then `gh release create v<version>` with all packages, the final `.config` and `SHA256SUMS`.
+2. **build** — one matrix job per remaining version: `scripts/install-build-deps.sh`, then `scripts/build-kernel.sh` (`make bindeb-pkg` + `make binrpm-pkg`, plus a second `binrpm-pkg` pass producing `*.el8.*.rpm` with dist tag `.el8` and xz payload for RHEL/Rocky/Alma 8), then `gh release create v<version>` with all packages, the final `.config` and `SHA256SUMS`.
 
 Both jobs run on the self-hosted runner label `yesong-lab` inside a `debian:trixie` container (GCC 14, ships both `dpkg-dev` and `rpmbuild`). The runner must support container jobs (Docker installed) and have roughly 30 GB free disk per concurrent build.
 
@@ -36,8 +36,10 @@ Edit `configs/fragment.config` to customize.
 ```sh
 # Debian / Ubuntu
 sudo apt install ./linux-image-*.deb ./linux-headers-*.deb
-# Fedora / RHEL / openSUSE
-sudo dnf install ./kernel-*.rpm
+# Fedora / RHEL 9+ / openSUSE (generic packages, not *.el8.*)
+sudo dnf install $(ls ./kernel-*.rpm | grep -v '\.el8\.')
+# RHEL / Rocky / Alma 8
+sudo dnf install ./kernel-*.el8.*.rpm
 ```
 
 ## Local build
