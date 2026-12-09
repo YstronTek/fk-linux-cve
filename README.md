@@ -29,12 +29,14 @@ Defined in `configs/profiles.json` (each profile compiles with `CONFIG_LOCALVERS
    For each version, it checks the release's existing assets against every profile in `configs/profiles.json` and schedules only the missing profiles. Already-built profiles are never recompiled.
 2. **build** — one matrix job per version with missing profiles (`max-parallel: 2`): installs dependencies (`scripts/install-build-deps.sh`), then builds (`scripts/build-kernel.sh`) and incrementally publishes (`scripts/publish-release.sh`) each missing profile one by one, updating `SHA256SUMS` and release notes after every profile.
 
-Both jobs run on the self-hosted runner label `yesong-lab` inside a `debian:trixie` container with `/var/cache/fk-linux-cve` mounted at `/cache`:
+Both jobs run on the self-hosted runner label `yesong-lab` inside a `debian:trixie` container. If the runner environment mounts a writable persistent volume at `/cache` (e.g. via ARC pod template) or sets the repository variable `CACHE_DIR`, the workflow uses it for cross-run caching:
 
-- `/cache/ccache` — shared `ccache` directory (`CCACHE_MAXSIZE` defaults to `50G`, override with repo variable `CCACHE_MAXSIZE`);
-- `/cache/tarballs` — cached kernel.org source tarballs (auto-pruned after 60 days);
-- `/cache/configs` — cached upstream distro kernel configs (24h TTL with stale fallback);
-- `/cache/apt` — cached APT package archives and lists (serialized via `flock`).
+- `$CACHE_DIR/ccache` — shared `ccache` directory (`CCACHE_MAXSIZE` defaults to `50G`, override with repo variable `CCACHE_MAXSIZE`);
+- `$CACHE_DIR/tarballs` — cached kernel.org source tarballs (auto-pruned after 60 days);
+- `$CACHE_DIR/configs` — cached upstream distro kernel configs (24h TTL with stale fallback);
+- `$CACHE_DIR/apt` — cached APT package archives and lists (serialized via `flock`).
+
+When no persistent cache volume is mounted, each `build` job falls back to a per-job cache under `$RUNNER_TEMP/fk-cache` so the kernel tarball, fetched configs, and `ccache` are still shared across all profiles built for that version.
 
 Release conventions:
 

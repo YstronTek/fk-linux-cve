@@ -33,7 +33,7 @@ concurrency:
 env:
   GH_REPO: ${{ github.repository }}
   GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-  CACHE_DIR: /cache
+  CACHE_DIR: ${{ vars.CACHE_DIR || '' }}
   CCACHE_MAXSIZE: ${{ vars.CCACHE_MAXSIZE || '50G' }}
 
 defaults:
@@ -45,8 +45,6 @@ jobs:
     runs-on: yesong-lab
     container:
       image: debian:trixie
-      volumes:
-        - /var/cache/fk-linux-cve:/cache
     outputs:
       matrix: ${{ steps.check.outputs.matrix }}
       count: ${{ steps.check.outputs.count }}
@@ -55,23 +53,38 @@ jobs:
 
       - name: Install tools
         run: |
-          mkdir -p "$CACHE_DIR/apt/archives/partial" "$CACHE_DIR/apt/lists/partial" "$CACHE_DIR/tarballs"
-          rm -f /etc/apt/apt.conf.d/docker-clean
-          cat >/etc/apt/apt.conf.d/99-fk-cache.conf <<EOF
-          Dir::Cache::archives "$CACHE_DIR/apt/archives";
-          Dir::State::lists "$CACHE_DIR/apt/lists";
+          cache_dir=${CACHE_DIR:-}
+          if [[ -z $cache_dir && -d /cache && -w /cache ]]; then
+            cache_dir=/cache
+          fi
+          if [[ -n $cache_dir ]]; then
+            mkdir -p "$cache_dir/apt/archives/partial" "$cache_dir/apt/lists/partial" "$cache_dir/tarballs"
+            rm -f /etc/apt/apt.conf.d/docker-clean
+            cat >/etc/apt/apt.conf.d/99-fk-cache.conf <<EOF
+          Dir::Cache::archives "$cache_dir/apt/archives";
+          Dir::State::lists "$cache_dir/apt/lists";
           APT::Keep-Downloaded-Packages "true";
           Binary::apt::APT::Keep-Downloaded-Packages "true";
           EOF
-          exec 9>"$CACHE_DIR/apt.lock"
-          flock 9
-          apt-get update --error-on=any
-          apt-get install -y --no-install-recommends ca-certificates curl gh jq
-          flock -u 9
+            exec 9>"$cache_dir/apt.lock"
+            flock 9
+            apt-get update --error-on=any
+            apt-get install -y --no-install-recommends ca-certificates curl gh jq
+            flock -u 9
+          else
+            apt-get update --error-on=any
+            apt-get install -y --no-install-recommends ca-certificates curl gh jq
+          fi
 
       - name: Prune stale cached tarballs
         run: |
-          find "$CACHE_DIR/tarballs" -maxdepth 1 -name 'linux-*.tar.*' -mtime +60 -delete || true
+          cache_dir=${CACHE_DIR:-}
+          if [[ -z $cache_dir && -d /cache && -w /cache ]]; then
+            cache_dir=/cache
+          fi
+          if [[ -n $cache_dir && -d "$cache_dir/tarballs" ]]; then
+            find "$cache_dir/tarballs" -maxdepth 1 -name 'linux-*.tar.*' -mtime +60 -delete || true
+          fi
 
       - name: Find unbuilt releases and missing profiles
         id: check
@@ -93,8 +106,6 @@ jobs:
     runs-on: yesong-lab
     container:
       image: debian:trixie
-      volumes:
-        - /var/cache/fk-linux-cve:/cache
     timeout-minutes: 360
     strategy:
       fail-fast: false
@@ -102,6 +113,19 @@ jobs:
       matrix: ${{ fromJSON(needs.check.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v5
+
+      - name: Resolve cache directory
+        run: |
+          cache_dir=${CACHE_DIR:-}
+          if [[ -z $cache_dir && -d /cache && -w /cache ]]; then
+            cache_dir=/cache
+          fi
+          if [[ -n $cache_dir ]]; then
+            echo "Using persistent cache directory: $cache_dir"
+            echo "CACHE_DIR=$cache_dir" >>"$GITHUB_ENV"
+          else
+            echo "No persistent cache mounted; using per-job cache under $RUNNER_TEMP/fk-cache"
+          fi
 
       - name: Install build dependencies
         run: bash scripts/install-build-deps.sh
@@ -116,6 +140,7 @@ jobs:
           LATEST: ${{ matrix.latest }}
           PROFILES: ${{ matrix.profiles }}
         run: |
+          export CACHE_DIR="${CACHE_DIR:-$RUNNER_TEMP/fk-cache}"
           IFS=',' read -ra profile_list <<<"$PROFILES"
           failed=()
           for profile in "${profile_list[@]}"; do
@@ -147,4 +172,4 @@ jobs:
 
       - name: Clean up
         if: always()
-        run: rm -rf out "$RUNNER_TEMP"/kernel-build-*
+        run: rm -rf out "$RUNNER_TEMP"/kernel-build-* "$RUNNER_TEMP"/fk-cache
