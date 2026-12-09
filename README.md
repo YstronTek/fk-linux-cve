@@ -1,50 +1,93 @@
 # fk-linux-cve
 
-Daily GitHub Actions build of the latest kernel.org kernels as `.deb` and `.rpm` packages, published as GitHub releases.
+Daily GitHub Actions build of the latest kernel.org kernels across multiple distro kernel configurations (`.deb` and `.rpm`), published as GitHub releases with automatic historical backfill and persistent host build caching.
+
+## Supported profiles
+
+Defined in `configs/profiles.json` (each profile compiles with `CONFIG_LOCALVERSION="-<profile>"` so packages and `/boot` artifacts never collide):
+
+| Profile | Target OS | Base config source | Package format | RPM dist / payload |
+| ------- | --------- | ------------------ | -------------- | ------------------ |
+| `fedora` | Fedora / openSUSE | Fedora rawhide `kernel-x86_64-fedora.config` | `.rpm` | generic (zstd) |
+| `debian13` | Debian 13 (Trixie) | Official Debian `linux-config-*` (`config.amd64_none_amd64.xz`) | `.deb` | — |
+| `el7` | RHEL / CentOS 7 | ELRepo `kernel-ml/el7` (`config-*-x86_64`) | `.rpm` | `.el7`, `w9.xzdio`, sbin PATH fix |
+| `el8` | RHEL / Rocky / Alma 8 (ELRepo) | ELRepo `kernel-ml/el8` (`config-*-x86_64`) | `.rpm` | `.el8`, `w9.xzdio`, sbin PATH fix |
+| `el9` | RHEL / Rocky / Alma 9 (ELRepo) | ELRepo `kernel-ml/el9` (`config-*-x86_64`) | `.rpm` | `.el9` |
+| `el10` | RHEL / Rocky / Alma 10 (ELRepo) | ELRepo `kernel-ml/el10` (`config-*-x86_64`) | `.rpm` | `.el10` |
+| `rocky8` | Rocky Linux 8 | Rocky Linux dist-git `r8` (`kernel-x86_64.config`) | `.rpm` | `.el8`, `w9.xzdio`, sbin PATH fix |
+| `rocky9` | Rocky Linux 9 | Rocky Linux dist-git `r9` (`kernel-x86_64-rhel.config`) | `.rpm` | `.el9` |
+| `rocky10` | Rocky Linux 10 | Rocky Linux dist-git `r10` (`kernel-x86_64-rhel.config`) | `.rpm` | `.el10` |
 
 ## What gets built
 
 `.github/workflows/kernel-build.yml` runs daily (01:30 UTC) and on manual dispatch:
 
-1. **check** — `scripts/check-releases.sh` reads <https://www.kernel.org/releases.json>, takes every `mainline`, `stable` and `longterm` entry that is not EOL, and drops versions that already have a published release tagged `v<version>`. Already-built versions are never recompiled.
-2. **build** — one matrix job per remaining version: `scripts/install-build-deps.sh`, then `scripts/build-kernel.sh` (`make bindeb-pkg` + `make binrpm-pkg`, plus a second `binrpm-pkg` pass producing `*.el8.*.rpm` with dist tag `.el8` and xz payload for RHEL/Rocky/Alma 8), then `gh release create v<version>` with all packages, the final `.config` and `SHA256SUMS`.
+1. **check** — `scripts/check-releases.sh` inspects BOTH:
+   - every active (non-EOL) `mainline`, `stable`, and `longterm` entry on <https://www.kernel.org/releases.json>, and
+   - every previously published GitHub release in this repository (`INCLUDE_EXISTING=true`).
 
-Both jobs run on the self-hosted runner label `yesong-lab` inside a `debian:trixie` container (GCC 14, ships both `dpkg-dev` and `rpmbuild`). The runner must support container jobs (Docker installed) and have roughly 30 GB free disk per concurrent build.
+   For each version, it checks the release's existing assets against every profile in `configs/profiles.json` and schedules only the missing profiles. Already-built profiles are never recompiled.
+2. **build** — one matrix job per version with missing profiles (`max-parallel: 2`): installs dependencies (`scripts/install-build-deps.sh`), then builds (`scripts/build-kernel.sh`) and incrementally publishes (`scripts/publish-release.sh`) each missing profile one by one, updating `SHA256SUMS` and release notes after every profile.
+
+Both jobs run on the self-hosted runner label `yesong-lab` inside a `debian:trixie` container with `/var/cache/fk-linux-cve` mounted at `/cache`:
+
+- `/cache/ccache` — shared `ccache` directory (`CCACHE_MAXSIZE` defaults to `50G`, override with repo variable `CCACHE_MAXSIZE`);
+- `/cache/tarballs` — cached kernel.org source tarballs (auto-pruned after 60 days);
+- `/cache/configs` — cached upstream distro kernel configs (24h TTL with stale fallback);
+- `/cache/apt` — cached APT package archives and lists (serialized via `flock`).
 
 Release conventions:
 
-| moniker  | tag example  | GitHub flags                         |
-| -------- | ------------ | ------------------------------------ |
-| mainline | `v7.4-rc3`   | prerelease                           |
-| stable   | `v7.3.5`     | marked Latest (newest stable only)   |
-| longterm | `v6.12.118`  | not Latest                           |
+| moniker  | tag example | GitHub flags                       |
+| -------- | ----------- | ---------------------------------- |
+| mainline | `v7.4-rc5`  | prerelease                         |
+| stable   | `v7.3.8`    | marked Latest (newest stable only) |
+| longterm | `v6.12.121` | not Latest                         |
 
-A failed build publishes nothing, so the version is retried on the next run. Interrupted uploads leave only a draft, which does not count as built and is deleted before the retry publishes.
+Manual `workflow_dispatch` supports optional filters: `include_existing`, `profiles`, `versions`, and `max_versions`.
 
-## Kernel config
+## Kernel config fragments
 
-Base: Fedora rawhide's `kernel-x86_64-fedora.config` from <https://src.fedoraproject.org/rpms/kernel>, downloaded at build time (override with `BASE_CONFIG_URL`). Rawhide tracks mainline closely, so few symbols are new to it. `configs/fragment.config` is merged on top, then `make olddefconfig` fills in defaults for anything the base lacks (Rust is dropped automatically since the container has no rustc). The fragment:
+Every profile merges `configs/fragment.config` (plus an optional per-profile fragment in `configs/fragments/<profile>.config`) on top of its distro base config, then runs `make olddefconfig`. The common fragment:
 
-- clears signing certificate paths; modules are signed with a per-build autogenerated key, so **Secure Boot with enforced signature checks will reject these kernels**;
-- disables debug info (and therefore BTF);
-- disables `CONFIG_WERROR`.
+- clears external signing certificate paths and resets `CONFIG_MODULE_SIG_KEY` to an autogenerated per-build key (**Secure Boot with enforced signature checks will reject these kernels**);
+- disables debug info and BTF;
+- disables `CONFIG_WERROR` and `CONFIG_GCC_PLUGINS` for older LTS compatibility under GCC 14 and better `ccache` reuse.
 
-Edit `configs/fragment.config` to customize.
+`el7` / `el8` / `rocky8` fragments additionally disable zstd module compression and enforce `x86-64` baseline compatibility (`CONFIG_GENERIC_CPU=y`).
 
 ## Install
 
 ```sh
-# Debian / Ubuntu
-sudo apt install ./linux-image-*.deb ./linux-headers-*.deb
-# Fedora / RHEL 9+ / openSUSE (generic packages, not *.el8.*)
-sudo dnf install $(ls ./kernel-*.rpm | grep -v '\.el8\.')
-# RHEL / Rocky / Alma 8
-sudo dnf install ./kernel-*.el8.*.rpm
+# Debian 13 (Trixie) / Ubuntu
+sudo apt install ./linux-image-*-debian13_*.deb ./linux-headers-*-debian13_*.deb
+
+# EL7 (RHEL / CentOS 7)
+sudo yum localinstall ./kernel-*_el7-*.el7.x86_64.rpm
+
+# EL8 / Rocky 8 (choose either ELRepo config *_el8-* or Rocky official *_rocky8-*)
+sudo dnf install ./kernel-*_el8-*.el8.x86_64.rpm
+sudo dnf install ./kernel-*_rocky8-*.el8.x86_64.rpm
+
+# EL9 / Rocky 9
+sudo dnf install ./kernel-*_el9-*.el9.x86_64.rpm
+sudo dnf install ./kernel-*_rocky9-*.el9.x86_64.rpm
+
+# EL10 / Rocky 10
+sudo dnf install ./kernel-*_el10-*.el10.x86_64.rpm
+sudo dnf install ./kernel-*_rocky10-*.el10.x86_64.rpm
+
+# Fedora / openSUSE
+sudo dnf install ./kernel-*_fedora-*.x86_64.rpm
 ```
 
 ## Local build
 
 ```sh
-podman run --rm -it -v "$PWD":/repo debian:trixie bash -c \
-  '/repo/scripts/install-build-deps.sh && /repo/scripts/build-kernel.sh 6.12.118 https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.118.tar.xz /repo/out'
+podman run --rm -it \
+  -v "$PWD":/repo \
+  -v /var/cache/fk-linux-cve:/cache \
+  -e CACHE_DIR=/cache \
+  debian:trixie bash -c \
+  '/repo/scripts/install-build-deps.sh && /repo/scripts/build-kernel.sh 6.12.121 https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.121.tar.xz /repo/out rocky9'
 ```

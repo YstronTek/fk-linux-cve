@@ -1,90 +1,183 @@
 #!/usr/bin/env bash
-# Build .deb and .rpm binary packages for one kernel.org release.
+# Build binary kernel packages (.deb or .rpm) for one kernel.org release and
+# one distro config profile from configs/profiles.json.
 #
-# Usage: build-kernel.sh <version> <source-url> <out-dir>
+# Usage: build-kernel.sh <version> <source-url> <out-dir> [profile]
 #
-# Config: Fedora rawhide's x86_64 kernel config ($BASE_CONFIG_URL) +
-# configs/fragment.config; symbols missing from the base get defaults.
-# Writes *.deb, *.rpm, config-<kernelrelease> and SHA256SUMS to <out-dir>.
-# Scratch tree: $WORK_DIR (default $RUNNER_TEMP/kernel-build or /tmp/...).
+# Writes *.deb or *.rpm, config-<kernelrelease> and SHA256SUMS to <out-dir>.
+# Optional environment variables:
+#   CACHE_DIR         persistent cache dir (tarballs/, configs/, ccache/)
+#   CCACHE_MAXSIZE    ccache size limit (default 50G)
+#   USE_CCACHE        set to 0 to disable ccache (default 1)
+#   BASE_CONFIG_URL   override base kernel config URL
+#   WORK_DIR          scratch build directory
 set -euo pipefail
 
-if [[ $# -ne 3 ]]; then
-  echo "usage: $0 <version> <source-url> <out-dir>" >&2
+if [[ $# -lt 3 || $# -gt 4 ]]; then
+  echo "usage: $0 <version> <source-url> <out-dir> [profile]" >&2
   exit 2
 fi
+
 version=$1
 source_url=$2
 out_dir=$(realpath -m "$3")
+profile=${4:-fedora}
+
 repo_dir=$(realpath "$(dirname "$0")/..")
-work_dir=${WORK_DIR:-${RUNNER_TEMP:-/tmp}/kernel-build}
+profiles_file=$repo_dir/configs/profiles.json
+cache_dir=${CACHE_DIR:-}
+work_dir=${WORK_DIR:-${RUNNER_TEMP:-/tmp}/kernel-build-${version}-${profile}}
 src_dir=$work_dir/linux
-base_config_url=${BASE_CONFIG_URL:-https://src.fedoraproject.org/rpms/kernel/raw/rawhide/f/kernel-x86_64-fedora.config}
+
+entry=$(jq -ce --arg id "$profile" '.[] | select(.id == $id)' "$profiles_file") || {
+  echo "unknown profile: $profile" >&2
+  exit 2
+}
+
+format=$(jq -r '.format' <<<"$entry")
+dist=$(jq -r '.dist' <<<"$entry")
+rpm_payload=$(jq -r '.rpm_payload' <<<"$entry")
+legacy_sbin=$(jq -r '.legacy_sbin' <<<"$entry")
+profile_fragment=$(jq -r '.fragment' <<<"$entry")
 
 rm -rf "$work_dir" "$HOME/rpmbuild"
 mkdir -p "$src_dir" "$out_dir"
 
-echo "Downloading linux $version from $source_url"
-tarball=$work_dir/${source_url##*/}
-curl -fL --retry 3 -o "$tarball" "$source_url"
-tar -xf "$tarball" -C "$src_dir" --strip-components=1
-rm -f "$tarball"
+tarball_name=${source_url##*/}
+if [[ -n $cache_dir ]]; then
+  mkdir -p "$cache_dir/tarballs"
+  cached_tarball="$cache_dir/tarballs/$tarball_name"
+  lock_file="$cache_dir/tarballs/${tarball_name}.lock"
+  exec 8>"$lock_file"
+  flock 8
+  if [[ ! -s $cached_tarball ]]; then
+    echo "Downloading linux $version from $source_url into cache"
+    tmp_tar="${cached_tarball}.tmp.$$"
+    curl -fL --retry 3 -o "$tmp_tar" "$source_url"
+    mv -f "$tmp_tar" "$cached_tarball"
+  else
+    echo "Using cached tarball $cached_tarball"
+  fi
+  flock -u 8
+  tar -xf "$cached_tarball" -C "$src_dir" --strip-components=1
+else
+  echo "Downloading linux $version from $source_url"
+  tarball="$work_dir/$tarball_name"
+  curl -fL --retry 3 -o "$tarball" "$source_url"
+  tar -xf "$tarball" -C "$src_dir" --strip-components=1
+  rm -f "$tarball"
+fi
+
 cd "$src_dir"
 
-echo "Configuring from $base_config_url"
-curl -fsSL --retry 3 -o .config "$base_config_url"
-scripts/kconfig/merge_config.sh -m .config "$repo_dir/configs/fragment.config"
-make olddefconfig
-krelease=$(make -s kernelrelease)
-
-jobs=$(nproc)
-# Debian packages land in the parent directory ($work_dir).
-make -j"$jobs" bindeb-pkg
-# --nodeps: the RPM database on Debian is empty, so BuildRequires never match.
-# --build-in-place --buildroot: rpm >= 4.20 runs %install in a per-package
-# subdirectory; older kernel specs (e.g. 5.10) use paths relative to srctree.
-rpmopts="--nodeps --build-in-place --buildroot=$work_dir/rpmroot"
-# RPM output dir: <srctree>/rpmbuild since 6.x, ~/rpmbuild on older trees.
-rpm_dirs=("$src_dir/rpmbuild/RPMS" "$HOME/rpmbuild/RPMS")
-collect_rpms() {
-  local rpm_dir
-  for rpm_dir in "${rpm_dirs[@]}"; do
-    if [[ -d $rpm_dir ]]; then
-      find "$rpm_dir" -name '*.rpm' -exec cp -t "$out_dir" {} +
-      rm -rf "$rpm_dir"
-    fi
-  done
-}
-make -j"$jobs" binrpm-pkg RPMOPTS="$rpmopts"
-collect_rpms
-
-# EL8 variant: dist tag .el8 and xz payload (EL8's rpm 4.14 predates the
-# zstd default of newer rpm). Specs without %{?dist} in Release (older trees)
-# only get the .el8 suffix in the file name.
-el8opts="--define 'dist .el8' --define '_binary_payload w9.xzdio'"
-if ! grep -qF '%{?dist}' scripts/package/kernel.spec 2>/dev/null; then
-  el8opts+=" --define '_rpmfilename %{ARCH}/%{NAME}-%{VERSION}-%{RELEASE}.el8.%{ARCH}.rpm'"
+# Configure ccache via PATH symlinks so make, rpmbuild and dpkg-buildpackage
+# all use ccache transparently.
+if [[ ${USE_CCACHE:-1} != 0 ]] && command -v ccache >/dev/null 2>&1; then
+  if [[ -n $cache_dir ]]; then
+    export CCACHE_DIR=${CCACHE_DIR:-$cache_dir/ccache}
+    mkdir -p "$CCACHE_DIR"
+  fi
+  export CCACHE_MAXSIZE=${CCACHE_MAXSIZE:-50G}
+  export CCACHE_COMPRESS=${CCACHE_COMPRESS:-1}
+  export CCACHE_BASEDIR="$src_dir"
+  export CCACHE_NOHASHDIR=1
+  export CCACHE_SLOPPINESS="file_macro,time_macros,include_file_mtime,include_file_ctime,random_seed"
+  export KBUILD_BUILD_TIMESTAMP=${KBUILD_BUILD_TIMESTAMP:-"1970-01-01"}
+  if [[ -d /usr/lib/ccache ]]; then
+    export PATH="/usr/lib/ccache:$PATH"
+  fi
 fi
-# EL8 hosts keep these tools under sbin, not where upstream scriptlets
-# hardcode them (/usr/bin/kernel-install, ...): resolve via the scriptlet PATH
-# (/sbin:/bin:/usr/sbin:/usr/bin), falling back to the original path.
-# mkspec (older trees) emits the spec from an unquoted heredoc, so escape $.
-tools='kernel-install|depmod|installkernel|new-kernel-pkg|update-bootloader'
-for spec_src in scripts/package/kernel.spec scripts/package/mkspec; do
-  [[ -f $spec_src ]] || continue
-  esc=''
-  [[ $spec_src == */mkspec ]] && esc='\\'
-  sed -i -E 's#(/usr)?/s?bin/('"$tools"')\b#'"$esc"'$(command -v \2 || echo &)#g' "$spec_src"
-done
-make -j"$jobs" binrpm-pkg RPMOPTS="$rpmopts $el8opts"
-collect_rpms
 
-cp "$work_dir"/*.deb "$out_dir"/
+echo "Configuring linux $version for profile '$profile'"
+bash "$repo_dir/scripts/resolve-config.sh" "$profile" .config
+
+localver_frag="$work_dir/localversion.config"
+printf 'CONFIG_LOCALVERSION="-%s"\n' "$profile" >"$localver_frag"
+
+fragments=("$repo_dir/configs/fragment.config")
+if [[ -n $profile_fragment ]]; then
+  fragments+=("$repo_dir/$profile_fragment")
+fi
+fragments+=("$localver_frag")
+
+scripts/kconfig/merge_config.sh -m .config "${fragments[@]}"
+make olddefconfig
+
+krelease=$(make -s kernelrelease)
+if [[ $krelease != *"-${profile}" ]]; then
+  echo "expected kernelrelease ending with -${profile}, got: $krelease" >&2
+  exit 1
+fi
+echo "Kernel release: $krelease"
+
+export KBUILD_BUILD_VERSION=1
+jobs=$(nproc)
+
+case "$format" in
+  deb)
+    deb_pkgver="${krelease//-/.}-1"
+    make -j"$jobs" KDEB_PKGVERSION="$deb_pkgver" bindeb-pkg
+    cp "$work_dir"/*.deb "$out_dir"/
+    ;;
+  rpm)
+    # --nodeps: the RPM database on Debian is empty, so BuildRequires never match.
+    # --build-in-place --buildroot: rpm >= 4.20 runs %install in a per-package
+    # subdirectory; older kernel specs (e.g. 5.10) use paths relative to srctree.
+    rpmopts="--nodeps --build-in-place --buildroot=$work_dir/rpmroot"
+    if [[ -n $dist ]]; then
+      rpmopts+=" --define 'dist $dist'"
+      # Ensure Release includes %{?dist} on older kernel specs (5.10 - 6.18) so
+      # all subpackages (kernel, kernel-devel, kernel-headers) get the dist tag.
+      for spec_src in scripts/package/kernel.spec scripts/package/mkspec; do
+        [[ -f $spec_src ]] || continue
+        sed -i -E '/^[[:space:]]*Release:/ { /%\{\?dist\}/! s/[[:space:]]*$/%{?dist}/ }' "$spec_src"
+      done
+    fi
+    if [[ -n $rpm_payload ]]; then
+      rpmopts+=" --define '_binary_payload $rpm_payload' --define '_source_payload $rpm_payload'"
+    fi
+    if [[ $legacy_sbin == "true" ]]; then
+      # EL7/EL8 hosts keep these tools under sbin, not where upstream scriptlets
+      # hardcode them (/usr/bin/kernel-install, ...): resolve via scriptlet PATH
+      # (/sbin:/bin:/usr/sbin:/usr/bin), falling back to the original path.
+      tools='kernel-install|depmod|installkernel|new-kernel-pkg|update-bootloader'
+      for spec_src in scripts/package/kernel.spec scripts/package/mkspec; do
+        [[ -f $spec_src ]] || continue
+        esc=''
+        [[ $spec_src == */mkspec ]] && esc='\\'
+        sed -i -E 's#(/usr)?/s?bin/('"$tools"')\b#'"$esc"'$(command -v \2 || echo &)#g' "$spec_src"
+      done
+    fi
+
+    make -j"$jobs" binrpm-pkg RPMOPTS="$rpmopts"
+
+    # RPM output dir: <srctree>/rpmbuild since 6.x, ~/rpmbuild on older trees.
+    for rpm_dir in "$src_dir/rpmbuild/RPMS" "$HOME/rpmbuild/RPMS"; do
+      if [[ -d $rpm_dir ]]; then
+        find "$rpm_dir" -name '*.rpm' -exec cp -t "$out_dir" {} +
+        rm -rf "$rpm_dir"
+      fi
+    done
+    ;;
+  *)
+    echo "unsupported format '$format' for profile '$profile'" >&2
+    exit 1
+    ;;
+esac
+
 cp .config "$out_dir/config-$krelease"
 
+if [[ ${USE_CCACHE:-1} != 0 ]] && command -v ccache >/dev/null 2>&1; then
+  echo "=== ccache stats ==="
+  ccache -s || true
+fi
+
 cd "$out_dir"
-compgen -G '*.deb' >/dev/null || { echo "no .deb produced" >&2; exit 1; }
-compgen -G '*.rpm' >/dev/null || { echo "no .rpm produced" >&2; exit 1; }
-compgen -G '*.el8.*.rpm' >/dev/null || { echo "no el8 .rpm produced" >&2; exit 1; }
-sha256sum -- *.deb *.rpm "config-$krelease" >SHA256SUMS
+if [[ $format == "deb" ]]; then
+  compgen -G "linux-image-*-${profile}_*.deb" >/dev/null || { echo "no .deb produced for $profile" >&2; exit 1; }
+  sha256sum -- *.deb "config-$krelease" >SHA256SUMS
+else
+  compgen -G "kernel-*_${profile}-*.rpm" >/dev/null || { echo "no .rpm produced for $profile" >&2; exit 1; }
+  sha256sum -- *.rpm "config-$krelease" >SHA256SUMS
+fi
 cat SHA256SUMS

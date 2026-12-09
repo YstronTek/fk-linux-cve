@@ -4,11 +4,28 @@ on:
   schedule:
     - cron: "30 1 * * *" # daily, 01:30 UTC
   workflow_dispatch:
+    inputs:
+      include_existing:
+        description: "Check historical GitHub releases and backfill missing profiles"
+        type: boolean
+        default: true
+      profiles:
+        description: "Comma-separated profiles to build (empty = all from configs/profiles.json)"
+        type: string
+        default: ""
+      versions:
+        description: "Comma-separated kernel versions to build (empty = all)"
+        type: string
+        default: ""
+      max_versions:
+        description: "Max kernel versions per run (0 = unlimited)"
+        type: string
+        default: "0"
 
 permissions:
   contents: write
 
-# Never run two checks at once: both would see the same version as unbuilt.
+# Never run two checks/backfills at once: both would see the same missing assets.
 concurrency:
   group: kernel-build
   cancel-in-progress: false
@@ -16,6 +33,8 @@ concurrency:
 env:
   GH_REPO: ${{ github.repository }}
   GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  CACHE_DIR: /cache
+  CCACHE_MAXSIZE: ${{ vars.CCACHE_MAXSIZE || '50G' }}
 
 defaults:
   run:
@@ -26,6 +45,8 @@ jobs:
     runs-on: yesong-lab
     container:
       image: debian:trixie
+      volumes:
+        - /var/cache/fk-linux-cve:/cache
     outputs:
       matrix: ${{ steps.check.outputs.matrix }}
       count: ${{ steps.check.outputs.count }}
@@ -34,15 +55,35 @@ jobs:
 
       - name: Install tools
         run: |
-          apt-get update
+          mkdir -p "$CACHE_DIR/apt/archives/partial" "$CACHE_DIR/apt/lists/partial" "$CACHE_DIR/tarballs"
+          rm -f /etc/apt/apt.conf.d/docker-clean
+          cat >/etc/apt/apt.conf.d/99-fk-cache.conf <<EOF
+          Dir::Cache::archives "$CACHE_DIR/apt/archives";
+          Dir::State::lists "$CACHE_DIR/apt/lists";
+          APT::Keep-Downloaded-Packages "true";
+          Binary::apt::APT::Keep-Downloaded-Packages "true";
+          EOF
+          exec 9>"$CACHE_DIR/apt.lock"
+          flock 9
+          apt-get update --error-on=any
           apt-get install -y --no-install-recommends ca-certificates curl gh jq
+          flock -u 9
 
-      - name: Find unbuilt releases
+      - name: Prune stale cached tarballs
+        run: |
+          find "$CACHE_DIR/tarballs" -maxdepth 1 -name 'linux-*.tar.*' -mtime +60 -delete || true
+
+      - name: Find unbuilt releases and missing profiles
         id: check
+        env:
+          INCLUDE_EXISTING: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.include_existing) || 'true' }}
+          PROFILES_FILTER: ${{ inputs.profiles || '' }}
+          VERSIONS_FILTER: ${{ inputs.versions || '' }}
+          MAX_VERSIONS: ${{ inputs.max_versions || '0' }}
         run: |
           pending=$(bash scripts/check-releases.sh)
           jq . <<<"$pending"
-          echo "matrix=$(jq -c '{include: .}' <<<"$pending")" >>"$GITHUB_OUTPUT"
+          echo "matrix=$(jq -c '{include: map(del(.missing_profiles))}' <<<"$pending")" >>"$GITHUB_OUTPUT"
           echo "count=$(jq length <<<"$pending")" >>"$GITHUB_OUTPUT"
 
   build:
@@ -52,9 +93,12 @@ jobs:
     runs-on: yesong-lab
     container:
       image: debian:trixie
+      volumes:
+        - /var/cache/fk-linux-cve:/cache
     timeout-minutes: 360
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix: ${{ fromJSON(needs.check.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v5
@@ -62,10 +106,7 @@ jobs:
       - name: Install build dependencies
         run: bash scripts/install-build-deps.sh
 
-      - name: Build .deb and .rpm
-        run: bash scripts/build-kernel.sh "${{ matrix.version }}" "${{ matrix.source }}" out
-
-      - name: Publish release
+      - name: Build and publish missing profiles
         env:
           VERSION: ${{ matrix.version }}
           MONIKER: ${{ matrix.moniker }}
@@ -73,31 +114,37 @@ jobs:
           TAG: ${{ matrix.tag }}
           PRERELEASE: ${{ matrix.prerelease }}
           LATEST: ${{ matrix.latest }}
+          PROFILES: ${{ matrix.profiles }}
         run: |
-          # gh uploads into a draft and publishes at the end; drop drafts left
-          # by earlier interrupted runs of this tag.
-          gh api --paginate "repos/$GH_REPO/releases" \
-            --jq ".[] | select(.draft and .tag_name == \"$TAG\") | .id" |
-            while read -r id; do gh api -X DELETE "repos/$GH_REPO/releases/$id"; done
+          IFS=',' read -ra profile_list <<<"$PROFILES"
+          failed=()
+          for profile in "${profile_list[@]}"; do
+            [[ -n $profile ]] || continue
+            echo "::group::Build $VERSION [$profile]"
+            out_dir="out/$profile"
+            work_dir="$RUNNER_TEMP/kernel-build-${VERSION}-${profile}"
+            if WORK_DIR="$work_dir" bash scripts/build-kernel.sh "$VERSION" "$SOURCE" "$out_dir" "$profile"; then
+              echo "::endgroup::"
+              echo "::group::Publish $TAG [$profile]"
+              if ! bash scripts/publish-release.sh \
+                "$TAG" "$VERSION" "$MONIKER" "$SOURCE" "$PRERELEASE" "$LATEST" "$profile" "$out_dir"; then
+                echo "::error::Failed to publish $TAG [$profile]"
+                failed+=("$profile")
+              fi
+              echo "::endgroup::"
+            else
+              echo "::endgroup::"
+              echo "::error::Failed to build $VERSION [$profile]"
+              failed+=("$profile")
+            fi
+            rm -rf "$out_dir" "$work_dir"
+          done
 
-          {
-            echo "Linux $VERSION ($MONIKER), built from $SOURCE"
-            echo
-            echo "Config: Fedora rawhide kernel-x86_64-fedora.config + \`configs/fragment.config\` (attached as \`config-*\`)."
-            echo
-            echo '```'
-            cat out/SHA256SUMS
-            echo '```'
-          } >notes.md
-
-          flags=(--latest="$LATEST")
-          if [[ $PRERELEASE == true ]]; then flags+=(--prerelease); fi
-          gh release create "$TAG" out/* \
-            --target "$GITHUB_SHA" \
-            --title "Linux $VERSION ($MONIKER)" \
-            --notes-file notes.md \
-            "${flags[@]}"
+          if (( ${#failed[@]} > 0 )); then
+            echo "Failed profiles for $VERSION: ${failed[*]}" >&2
+            exit 1
+          fi
 
       - name: Clean up
         if: always()
-        run: rm -rf out notes.md "$RUNNER_TEMP/kernel-build"
+        run: rm -rf out "$RUNNER_TEMP"/kernel-build-*

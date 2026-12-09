@@ -1,0 +1,110 @@
+[
+  {
+    "id": "fedora",
+    "label": "Fedora Rawhide",
+    "format": "rpm",
+    "config_type": "url",
+    "config_source": "https://src.fedoraproject.org/rpms/kernel/raw/rawhide/f/kernel-x86_64-fedora.config",
+    "dist": "",
+    "rpm_payload": "",
+    "legacy_sbin": false,
+    "fragment": "",
+    "legacy_match": true
+  },
+  {
+    "id": "debian13",
+    "label": "Debian 13 (Trixie)",
+    "format": "deb",
+    "config_type": "debian-pkg",
+    "config_source": "config.amd64_none_amd64.xz",
+    "dist": "",
+    "rpm_payload": "",
+    "legacy_sbin": false,
+    "fragment": "",
+    "legacy_match": false
+  },
+  {
+    "id": "el7",
+    "label": "EL7 (ELRepo)",
+    "format": "rpm",
+    "config_type": "elrepo",
+    "config_source": "kernel-ml/el7",
+    "dist": ".el7",
+    "rpm_payload": "w9.xzdio",
+    "legacy_sbin": true,
+    "fragment": "configs/fragments/el7.config",
+    "legacy_match": false
+  },
+  {
+    "id": "el8",
+    "label": "EL8 (ELRepo)",
+    "format": "rpm",
+    "config_type": "elrepo",
+    "config_source": "kernel-ml/el8",
+    "dist": ".el8",
+    "rpm_payload": "w9.xzdio",
+    "legacy_sbin": true,
+    "fragment": "configs/fragments/el8.config",
+    "legacy_match": false
+  },
+  {
+    "id": "el9",
+    "label": "EL9 (ELRepo)",
+    "format": "rpm",
+    "config_type": "elrepo",
+    "config_source": "kernel-ml/el9",
+    "dist": ".el9",
+    "rpm_payload": "",
+    "legacy_sbin": false,
+    "fragment": "",
+    "legacy_match": false
+  },
+  {
+    "id": "el10",
+    "label": "EL10 (ELRepo)",
+    "format": "rpm",
+    "config_type": "elrepo",
+    "config_source": "kernel-ml/el10",
+    "dist": ".el10",
+    "rpm_payload": "",
+    "legacy_sbin": false,
+    "fragment": "",
+    "legacy_match": false
+  },
+  {
+    "id": "rocky8",
+    "label": "Rocky Linux 8",
+    "format": "rpm",
+    "config_type": "url",
+    "config_source": "https://git.rockylinux.org/staging/rpms/kernel/-/raw/r8/SOURCES/kernel-x86_64.config",
+    "dist": ".el8",
+    "rpm_payload": "w9.xzdio",
+    "legacy_sbin": true,
+    "fragment": "configs/fragments/el8.config",
+    "legacy_match": false
+  },
+  {
+    "id": "rocky9",
+    "label": "Rocky Linux 9",
+    "format": "rpm",
+    "config_type": "url",
+    "config_source": "https://git.rockylinux.org/staging/rpms/kernel/-/raw/r9/SOURCES/kernel-x86_64-rhel.config",
+    "dist": ".el9",
+    "rpm_payload": "",
+    "legacy_sbin": false,
+    "fragment": "",
+    "legacy_match": false
+  },
+  {
+    "id": "rocky10",
+    "label": "Rocky Linux 10",
+    "format": "rpm",
+    "config_type": "url",
+    "config_source": "https://git.rockylinux.org/staging/rpms/kernel/-/raw/r10/SOURCES/kernel-x86_64-rhel.config",
+    "dist": ".el10",
+    "rpm_payload": "",
+    "legacy_sbin": false,
+    "fragment": "",
+    "legacy_match": false
+  }
+]
