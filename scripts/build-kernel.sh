@@ -11,6 +11,7 @@
 #   USE_CCACHE        set to 0 to disable ccache (default 1)
 #   BASE_CONFIG_URL   override base kernel config URL
 #   WORK_DIR          scratch build directory
+#   BUILD_JOBS        override parallel make job count (default: cgroup-aware nproc)
 set -euo pipefail
 
 if [[ $# -lt 3 || $# -gt 4 ]]; then
@@ -28,6 +29,56 @@ profiles_file=$repo_dir/configs/profiles.json
 cache_dir=${CACHE_DIR:-}
 work_dir=${WORK_DIR:-${RUNNER_TEMP:-/tmp}/kernel-build-${version}-${profile}}
 src_dir=$work_dir/linux
+
+curl_tarball_opts=(
+  -fL
+  --connect-timeout 30
+  --max-time 600
+  --retry 5
+  --retry-delay 5
+  --retry-all-errors
+)
+
+detect_jobs() {
+  if [[ -n ${BUILD_JOBS:-} && ${BUILD_JOBS} =~ ^[1-9][0-9]*$ ]]; then
+    echo "$BUILD_JOBS"
+    return
+  fi
+
+  local host_cpus quota_cpus=""
+  host_cpus=$(nproc)
+
+  if [[ -r /sys/fs/cgroup/cpu.max ]]; then
+    local quota period
+    read -r quota period </sys/fs/cgroup/cpu.max || true
+    if [[ ${quota:-} =~ ^[0-9]+$ && ${period:-} =~ ^[1-9][0-9]*$ && $quota -gt 0 ]]; then
+      quota_cpus=$(( (quota + period - 1) / period ))
+    fi
+  elif [[ -r /sys/fs/cgroup/cpu/cpu.cfs_quota_us && -r /sys/fs/cgroup/cpu/cpu.cfs_period_us ]]; then
+    local quota period
+    read -r quota </sys/fs/cgroup/cpu/cpu.cfs_quota_us || true
+    read -r period </sys/fs/cgroup/cpu/cpu.cfs_period_us || true
+    if [[ ${quota:-} =~ ^[0-9]+$ && ${period:-} =~ ^[1-9][0-9]*$ && $quota -gt 0 ]]; then
+      quota_cpus=$(( (quota + period - 1) / period ))
+    fi
+  fi
+
+  if [[ -n $quota_cpus && $quota_cpus -lt $host_cpus ]]; then
+    echo $(( quota_cpus < 1 ? 1 : quota_cpus ))
+  else
+    echo "$host_cpus"
+  fi
+}
+
+download_tarball_to() {
+  local dest=$1
+  local tmp="${dest}.tmp.$$"
+  if ! curl "${curl_tarball_opts[@]}" -o "$tmp" "$source_url"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  mv -f "$tmp" "$dest"
+}
 
 entry=$(jq -ce --arg id "$profile" '.[] | select(.id == $id)' "$profiles_file") || {
   echo "unknown profile: $profile" >&2
@@ -52,18 +103,27 @@ if [[ -n $cache_dir ]]; then
   flock 8
   if [[ ! -s $cached_tarball ]]; then
     echo "Downloading linux $version from $source_url into cache"
-    tmp_tar="${cached_tarball}.tmp.$$"
-    curl -fL --retry 3 -o "$tmp_tar" "$source_url"
-    mv -f "$tmp_tar" "$cached_tarball"
+    download_tarball_to "$cached_tarball"
   else
     echo "Using cached tarball $cached_tarball"
   fi
   flock -u 8
-  tar -xf "$cached_tarball" -C "$src_dir" --strip-components=1
+
+  if ! tar -xf "$cached_tarball" -C "$src_dir" --strip-components=1; then
+    echo "WARNING: cached tarball $cached_tarball failed to extract; re-downloading" >&2
+    rm -rf "$src_dir"
+    mkdir -p "$src_dir"
+    exec 8>"$lock_file"
+    flock 8
+    rm -f "$cached_tarball"
+    download_tarball_to "$cached_tarball"
+    flock -u 8
+    tar -xf "$cached_tarball" -C "$src_dir" --strip-components=1
+  fi
 else
   echo "Downloading linux $version from $source_url"
   tarball="$work_dir/$tarball_name"
-  curl -fL --retry 3 -o "$tarball" "$source_url"
+  download_tarball_to "$tarball"
   tar -xf "$tarball" -C "$src_dir" --strip-components=1
   rm -f "$tarball"
 fi
@@ -111,7 +171,8 @@ fi
 echo "Kernel release: $krelease"
 
 export KBUILD_BUILD_VERSION=1
-jobs=$(nproc)
+jobs=$(detect_jobs)
+echo "Build parallelism: $jobs (nproc=$(nproc))"
 
 case "$format" in
   deb)
@@ -134,7 +195,11 @@ case "$format" in
       done
     fi
     if [[ -n $rpm_payload ]]; then
-      rpmopts+=" --define '_binary_payload $rpm_payload' --define '_source_payload $rpm_payload'"
+      # Bind T0 auto-threading to a bounded thread count (<=8) to speed up xz
+      # packaging without risking OOM on high-core-count runners.
+      xz_threads=$(( jobs > 8 ? 8 : jobs ))
+      resolved_payload=${rpm_payload/T0./T${xz_threads}.}
+      rpmopts+=" --define '_binary_payload $resolved_payload' --define '_source_payload $resolved_payload'"
     fi
     if [[ $legacy_sbin == "true" ]]; then
       # EL7/EL8 hosts keep these tools under sbin, not where upstream scriptlets

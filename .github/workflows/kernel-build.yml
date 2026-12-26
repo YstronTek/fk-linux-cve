@@ -21,6 +21,10 @@ on:
         description: "Max kernel versions per run (0 = unlimited)"
         type: string
         default: "0"
+      max_profiles_per_job:
+        description: "Max profiles per build job batch (0 = all profiles in one job)"
+        type: string
+        default: "3"
 
 permissions:
   contents: write
@@ -45,14 +49,33 @@ jobs:
     runs-on: yesong-lab
     container:
       image: debian:trixie
+    timeout-minutes: 30
     outputs:
       matrix: ${{ steps.check.outputs.matrix }}
       count: ${{ steps.check.outputs.count }}
+      versions: ${{ steps.check.outputs.versions }}
     steps:
       - uses: actions/checkout@v5
 
       - name: Install tools
         run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt_opts=(-o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+          install_tools() {
+            local attempt=1
+            while true; do
+              if apt-get "${apt_opts[@]}" update --error-on=any &&
+                apt-get "${apt_opts[@]}" install -y --no-install-recommends ca-certificates curl gh jq; then
+                return 0
+              fi
+              if (( attempt >= 3 )); then
+                return 1
+              fi
+              sleep $((attempt * 5))
+              attempt=$((attempt + 1))
+            done
+          }
+
           cache_dir=${CACHE_DIR:-}
           if [[ -z $cache_dir && -d /cache && -w /cache ]]; then
             cache_dir=/cache
@@ -68,12 +91,10 @@ jobs:
           EOF
             exec 9>"$cache_dir/apt.lock"
             flock 9
-            apt-get update --error-on=any
-            apt-get install -y --no-install-recommends ca-certificates curl gh jq
+            install_tools
             flock -u 9
           else
-            apt-get update --error-on=any
-            apt-get install -y --no-install-recommends ca-certificates curl gh jq
+            install_tools
           fi
 
       - name: Prune stale cached tarballs
@@ -93,16 +114,18 @@ jobs:
           PROFILES_FILTER: ${{ inputs.profiles || '' }}
           VERSIONS_FILTER: ${{ inputs.versions || '' }}
           MAX_VERSIONS: ${{ inputs.max_versions || '0' }}
+          MAX_PROFILES_PER_JOB: ${{ inputs.max_profiles_per_job || '3' }}
         run: |
           pending=$(bash scripts/check-releases.sh)
           jq . <<<"$pending"
           echo "matrix=$(jq -c '{include: map(del(.missing_profiles))}' <<<"$pending")" >>"$GITHUB_OUTPUT"
           echo "count=$(jq length <<<"$pending")" >>"$GITHUB_OUTPUT"
+          echo "versions=$(jq -c 'unique_by(.tag) | map({tag, version, moniker, source})' <<<"$pending")" >>"$GITHUB_OUTPUT"
 
   build:
     needs: check
     if: needs.check.outputs.count != '0'
-    name: ${{ matrix.version }} (${{ matrix.moniker }})
+    name: ${{ matrix.version }} (${{ matrix.moniker }}) [${{ matrix.batch }}: ${{ matrix.profiles }}]
     runs-on: yesong-lab
     container:
       image: debian:trixie
@@ -140,7 +163,15 @@ jobs:
           LATEST: ${{ matrix.latest }}
           PROFILES: ${{ matrix.profiles }}
         run: |
+          has_persistent_cache=0
+          if [[ -n ${CACHE_DIR:-} ]]; then
+            has_persistent_cache=1
+          fi
           export CACHE_DIR="${CACHE_DIR:-$RUNNER_TEMP/fk-cache}"
+          if (( ! has_persistent_cache )) && [[ $PROFILES != *,* ]]; then
+            export USE_CCACHE=0
+          fi
+
           IFS=',' read -ra profile_list <<<"$PROFILES"
           failed=()
           for profile in "${profile_list[@]}"; do
@@ -172,4 +203,69 @@ jobs:
 
       - name: Clean up
         if: always()
-        run: rm -rf out "$RUNNER_TEMP"/kernel-build-* "$RUNNER_TEMP"/fk-cache
+        run: |
+          rm -rf out "$RUNNER_TEMP"/kernel-build-* "$RUNNER_TEMP"/fk-cache || {
+            sleep 2
+            rm -rf out "$RUNNER_TEMP"/kernel-build-* "$RUNNER_TEMP"/fk-cache || true
+          }
+
+  finalize:
+    needs: [check, build]
+    if: "!cancelled() && needs.check.result == 'success' && needs.check.outputs.count != '0' && needs.check.outputs.versions != '' && needs.check.outputs.versions != '[]'"
+    runs-on: yesong-lab
+    container:
+      image: debian:trixie
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install tools
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt_opts=(-o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+          install_tools() {
+            local attempt=1
+            while true; do
+              if apt-get "${apt_opts[@]}" update --error-on=any &&
+                apt-get "${apt_opts[@]}" install -y --no-install-recommends ca-certificates curl gh jq; then
+                return 0
+              fi
+              if (( attempt >= 3 )); then
+                return 1
+              fi
+              sleep $((attempt * 5))
+              attempt=$((attempt + 1))
+            done
+          }
+
+          cache_dir=${CACHE_DIR:-}
+          if [[ -z $cache_dir && -d /cache && -w /cache ]]; then
+            cache_dir=/cache
+          fi
+          if [[ -n $cache_dir ]]; then
+            mkdir -p "$cache_dir/apt/archives/partial" "$cache_dir/apt/lists/partial"
+            rm -f /etc/apt/apt.conf.d/docker-clean
+            cat >/etc/apt/apt.conf.d/99-fk-cache.conf <<EOF
+          Dir::Cache::archives "$cache_dir/apt/archives";
+          Dir::State::lists "$cache_dir/apt/lists";
+          APT::Keep-Downloaded-Packages "true";
+          Binary::apt::APT::Keep-Downloaded-Packages "true";
+          EOF
+            exec 9>"$cache_dir/apt.lock"
+            flock 9
+            install_tools
+            flock -u 9
+          else
+            install_tools
+          fi
+
+      - name: Reconcile release checksums and notes
+        env:
+          VERSIONS_JSON: ${{ needs.check.outputs.versions }}
+        run: |
+          while IFS=$'\t' read -r tag version moniker source; do
+            [[ -n $tag ]] || continue
+            echo "::group::Reconcile $tag"
+            bash scripts/publish-release.sh --reconcile "$tag" "$version" "$moniker" "$source"
+            echo "::endgroup::"
+          done < <(jq -r '.[] | [.tag, .version, .moniker, .source] | @tsv' <<<"$VERSIONS_JSON")

@@ -10,11 +10,11 @@ Defined in `configs/profiles.json` (each profile compiles with `CONFIG_LOCALVERS
 | ------- | --------- | ------------------ | -------------- | ------------------ |
 | `fedora` | Fedora / openSUSE | Fedora rawhide `kernel-x86_64-fedora.config` | `.rpm` | generic (zstd) |
 | `debian13` | Debian 13 (Trixie) | Official Debian `linux-config-*` (`config.amd64_none_amd64.xz`) | `.deb` | — |
-| `el7` | RHEL / CentOS 7 | ELRepo `kernel-ml/el7` (`config-*-x86_64`) | `.rpm` | `.el7`, `w9.xzdio`, sbin PATH fix |
-| `el8` | RHEL / Rocky / Alma 8 (ELRepo) | ELRepo `kernel-ml/el8` (`config-*-x86_64`) | `.rpm` | `.el8`, `w9.xzdio`, sbin PATH fix |
+| `el7` | RHEL / CentOS 7 | ELRepo `kernel-ml/el7` (`config-*-x86_64`) | `.rpm` | `.el7`, `w6T0.xzdio`, sbin PATH fix |
+| `el8` | RHEL / Rocky / Alma 8 (ELRepo) | ELRepo `kernel-ml/el8` (`config-*-x86_64`) | `.rpm` | `.el8`, `w6T0.xzdio`, sbin PATH fix |
 | `el9` | RHEL / Rocky / Alma 9 (ELRepo) | ELRepo `kernel-ml/el9` (`config-*-x86_64`) | `.rpm` | `.el9` |
 | `el10` | RHEL / Rocky / Alma 10 (ELRepo) | ELRepo `kernel-ml/el10` (`config-*-x86_64`) | `.rpm` | `.el10` |
-| `rocky8` | Rocky Linux 8 | Rocky Linux dist-git `r8` (`kernel-x86_64.config`) | `.rpm` | `.el8`, `w9.xzdio`, sbin PATH fix |
+| `rocky8` | Rocky Linux 8 | Rocky Linux dist-git `r8` (`kernel-x86_64.config`) | `.rpm` | `.el8`, `w6T0.xzdio`, sbin PATH fix |
 | `rocky9` | Rocky Linux 9 | Rocky Linux dist-git `r9` (`kernel-x86_64-rhel.config`) | `.rpm` | `.el9` |
 | `rocky10` | Rocky Linux 10 | Rocky Linux dist-git `r10` (`kernel-x86_64-rhel.config`) | `.rpm` | `.el10` |
 
@@ -26,8 +26,9 @@ Defined in `configs/profiles.json` (each profile compiles with `CONFIG_LOCALVERS
    - every active (non-EOL) `mainline`, `stable`, and `longterm` entry on <https://www.kernel.org/releases.json>, and
    - every previously published GitHub release in this repository (`INCLUDE_EXISTING=true`).
 
-   For each version, it checks the release's existing assets against every profile in `configs/profiles.json` and schedules only the missing profiles. Already-built profiles are never recompiled.
-2. **build** — one matrix job per version with missing profiles (`max-parallel: 2`): installs dependencies (`scripts/install-build-deps.sh`), then builds (`scripts/build-kernel.sh`) and incrementally publishes (`scripts/publish-release.sh`) each missing profile one by one, updating `SHA256SUMS` and release notes after every profile.
+   For each version, it checks the release's existing uploaded assets against every profile in `configs/profiles.json`, schedules only the missing profiles, and splits them into batches of up to `MAX_PROFILES_PER_JOB` (default `3`, e.g. `fedora,debian13,el7`, `el8,el9,el10`, `rocky8,rocky9,rocky10`) so no job approaches the 6-hour timeout while keeping similar profiles together for `ccache` reuse. Already-built profiles are never recompiled.
+2. **build** — one matrix job per `(version, batch)` (`max-parallel: 2`): installs dependencies (`scripts/install-build-deps.sh`), then builds (`scripts/build-kernel.sh`) and incrementally publishes (`scripts/publish-release.sh`) each missing profile one by one, regenerating `SHA256SUMS` and release notes from the release's uploaded assets.
+3. **finalize** — after all build batches finish, runs `scripts/publish-release.sh --reconcile` sequentially for every touched release so `SHA256SUMS` and release notes are guaranteed consistent even when multiple batches of the same version published concurrently.
 
 Both jobs run on the self-hosted runner label `yesong-lab` inside a `debian:trixie` container. If the runner environment mounts a writable persistent volume at `/cache` (e.g. via ARC pod template) or sets the repository variable `CACHE_DIR`, the workflow uses it for cross-run caching:
 
@@ -46,7 +47,7 @@ Release conventions:
 | stable   | `v7.3.8`    | marked Latest (newest stable only) |
 | longterm | `v6.12.121` | not Latest                         |
 
-Manual `workflow_dispatch` supports optional filters: `include_existing`, `profiles`, `versions`, and `max_versions`.
+Manual `workflow_dispatch` supports optional filters: `include_existing`, `profiles`, `versions`, `max_versions`, and `max_profiles_per_job`.
 
 ## Kernel config fragments
 

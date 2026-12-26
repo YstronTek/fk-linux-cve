@@ -1,19 +1,26 @@
 #!/usr/bin/env bash
-# Print a JSON array of kernel versions that are missing one or more target
-# profiles from configs/profiles.json in $GH_REPO.
+# Print a JSON array of build matrix entries for kernel versions that are
+# missing one or more target profiles from configs/profiles.json in $GH_REPO.
 #
 # Checks BOTH:
 #   1. All active (non-EOL) mainline, stable and longterm releases on kernel.org
 #   2. Previously published GitHub releases in $GH_REPO (when INCLUDE_EXISTING=true)
 #
+# When a version has more missing profiles than MAX_PROFILES_PER_JOB (default 3),
+# it is split into multiple batch entries so each CI job finishes well within
+# GitHub Actions' 6-hour job timeout while keeping similar profiles together for
+# per-job ccache reuse.
+#
 # Each element:
-#   {version, moniker, source, tag, prerelease, latest, existing, profiles, missing_profiles}
+#   {version, moniker, source, tag, prerelease, latest, existing, batch, profiles, missing_profiles}
 #
 # Optional environment variables:
-#   INCLUDE_EXISTING  true|false (default true) - inspect historical releases for missing profiles
-#   PROFILES_FILTER   comma-separated profile IDs (default: all profiles in configs/profiles.json)
-#   VERSIONS_FILTER   comma-separated kernel versions (default: all)
-#   MAX_VERSIONS      max number of versions to emit; 0 = unlimited (default 0)
+#   INCLUDE_EXISTING      true|false (default true) - inspect historical releases for missing profiles
+#   PROFILES_FILTER       comma-separated profile IDs (default: all profiles in configs/profiles.json)
+#   VERSIONS_FILTER       comma-separated kernel versions (default: all)
+#   MAX_VERSIONS          max number of versions to emit; 0 = unlimited (default 0)
+#   MAX_PROFILES_PER_JOB  max profiles per matrix job; 0 = unlimited (default 3)
+#   MAX_JOBS              hard cap on matrix entries (GitHub Actions limit is 256; 0 = unlimited)
 set -euo pipefail
 
 repo_dir=$(realpath "$(dirname "$0")/..")
@@ -22,11 +29,21 @@ include_existing=${INCLUDE_EXISTING:-true}
 profiles_filter=${PROFILES_FILTER:-}
 versions_filter=${VERSIONS_FILTER:-}
 max_versions=${MAX_VERSIONS:-0}
+max_profiles_per_job=${MAX_PROFILES_PER_JOB:-3}
+max_jobs=${MAX_JOBS:-256}
 
 if [[ -z ${GH_REPO:-} ]]; then
   echo "GH_REPO must be set (e.g. owner/repo)" >&2
   exit 2
 fi
+
+for var_name in max_versions max_profiles_per_job max_jobs; do
+  val=${!var_name}
+  if [[ ! $val =~ ^[0-9]+$ ]]; then
+    echo "$var_name must be a non-negative integer, got: $val" >&2
+    exit 2
+  fi
+done
 
 tmp_dir=$(mktemp -d)
 trap 'rm -rf "$tmp_dir"' EXIT
@@ -34,30 +51,45 @@ trap 'rm -rf "$tmp_dir"' EXIT
 releases_json="$tmp_dir/releases.json"
 gh_releases_file="$tmp_dir/gh_releases.json"
 
-curl -fsSL --retry 3 -o "$releases_json" https://www.kernel.org/releases.json
+curl -fsSL --connect-timeout 30 --max-time 60 \
+  --retry 5 --retry-delay 5 --retry-all-errors \
+  -o "$releases_json" https://www.kernel.org/releases.json
 
 # Fetch all releases (including assets and body) via REST API into a file
 # (avoids ARG_MAX limits as the number of releases grows).
-# Drafts are ignored: interrupted uploads do not count as published.
-gh api --paginate "repos/$GH_REPO/releases?per_page=100" |
-  jq -cs '
-    (add // [])
-    | map({
-        tag_name,
-        draft: (.draft // false),
-        prerelease: (.prerelease // false),
-        body: (.body // ""),
-        assets: [(.assets // [])[].name]
-      })
-  ' >"$gh_releases_file"
+# Drafts and incomplete ("starter") assets are ignored so interrupted uploads
+# never count as published.
+attempt=1
+while true; do
+  if gh api --paginate "repos/$GH_REPO/releases?per_page=100" |
+    jq -cs '
+      (add // [])
+      | map({
+          tag_name,
+          draft: (.draft // false),
+          prerelease: (.prerelease // false),
+          body: (.body // ""),
+          assets: [(.assets // [])[] | select((.state // "uploaded") == "uploaded") | .name]
+        })
+    ' >"$gh_releases_file"; then
+    break
+  fi
+  if (( attempt >= 5 )); then
+    echo "Failed to fetch GitHub releases after $attempt attempts" >&2
+    exit 1
+  fi
+  sleep $((attempt * 5))
+  attempt=$((attempt + 1))
+done
 
-jq -c \
+result=$(jq -c \
   --slurpfile all_profiles "$profiles_file" \
   --slurpfile gh_releases_wrap "$gh_releases_file" \
   --arg include_existing "$include_existing" \
   --arg profiles_filter "$profiles_filter" \
   --arg versions_filter "$versions_filter" \
-  --argjson max_versions "$max_versions" '
+  --argjson max_versions "$max_versions" \
+  --argjson max_profiles_per_job "$max_profiles_per_job" '
 
   def csv_list($s):
     ($s | gsub("[[:space:]]"; "") | split(",") | map(select(length > 0)));
@@ -102,6 +134,13 @@ jq -c \
         and ($assets | any(test("^config-[0-9]+(\\.[0-9]+)+(-rc[0-9]+)?$")))
         and ($assets | any(test("^kernel-[0-9].*\\.x86_64\\.rpm$") and (test("\\.el[0-9]+\\.") | not)))
       );
+
+  def chunk_list($list; $size):
+    if $size <= 0 or ($list | length) <= $size then
+      [$list]
+    else
+      [range(0; $list | length; $size) as $i | $list[$i : $i + $size]]
+    end;
 
   ($all_profiles[0]) as $defs
   | ($gh_releases_wrap[0]) as $gh_releases
@@ -187,11 +226,37 @@ jq -c \
           latest,
           existing,
           priority,
-          profiles: ($missing | join(",")),
           missing_profiles: $missing
         }
     )
   | sort_by(.priority, (if .existing then 1 else 0 end))
   | map(del(.priority))
   | (if $max_versions > 0 then .[:$max_versions] else . end)
-' "$releases_json"
+  | map(
+      . as $item
+      | chunk_list($item.missing_profiles; $max_profiles_per_job) as $batches
+      | ($batches | length) as $total
+      | range(0; $total) as $idx
+      | ($batches[$idx]) as $chunk
+      | {
+          version: $item.version,
+          moniker: $item.moniker,
+          source: $item.source,
+          tag: $item.tag,
+          prerelease: $item.prerelease,
+          latest: $item.latest,
+          existing: $item.existing,
+          batch: "\($idx + 1)/\($total)",
+          profiles: ($chunk | join(",")),
+          missing_profiles: $chunk
+        }
+    )
+' "$releases_json")
+
+total_jobs=$(jq length <<<"$result")
+if (( max_jobs > 0 && total_jobs > max_jobs )); then
+  echo "WARNING: truncating matrix from $total_jobs to $max_jobs jobs (GitHub Actions limit); remaining jobs will run next cycle" >&2
+  result=$(jq -c --argjson max "$max_jobs" '.[:$max]' <<<"$result")
+fi
+
+printf '%s\n' "$result"

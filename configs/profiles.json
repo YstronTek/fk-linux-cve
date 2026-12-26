@@ -5,6 +5,10 @@
     "format": "rpm",
     "config_type": "url",
     "config_source": "https://src.fedoraproject.org/rpms/kernel/raw/rawhide/f/kernel-x86_64-fedora.config",
+    "config_fallback_urls": [
+      "https://src.fedoraproject.org/rpms/kernel/raw/main/f/kernel-x86_64-fedora.config",
+      "https://src.fedoraproject.org/rpms/kernel/raw/f44/f/kernel-x86_64-fedora.config"
+    ],
     "dist": "",
     "rpm_payload": "",
     "legacy_sbin": false,
@@ -30,7 +34,7 @@
     "config_type": "elrepo",
     "config_source": "kernel-ml/el7",
     "dist": ".el7",
-    "rpm_payload": "w9.xzdio",
+    "rpm_payload": "w6T0.xzdio",
     "legacy_sbin": true,
     "fragment": "configs/fragments/el7.config",
     "legacy_match": false
@@ -42,7 +46,7 @@
     "config_type": "elrepo",
     "config_source": "kernel-ml/el8",
     "dist": ".el8",
-    "rpm_payload": "w9.xzdio",
+    "rpm_payload": "w6T0.xzdio",
     "legacy_sbin": true,
     "fragment": "configs/fragments/el8.config",
     "legacy_match": false
@@ -78,7 +82,7 @@
     "config_type": "url",
     "config_source": "https://git.rockylinux.org/staging/rpms/kernel/-/raw/r8/SOURCES/kernel-x86_64.config",
     "dist": ".el8",
-    "rpm_payload": "w9.xzdio",
+    "rpm_payload": "w6T0.xzdio",
     "legacy_sbin": true,
     "fragment": "configs/fragments/el8.config",
     "legacy_match": false
