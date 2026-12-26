@@ -125,7 +125,7 @@ jobs:
   build:
     needs: check
     if: needs.check.outputs.count != '0'
-    name: ${{ matrix.version }} (${{ matrix.moniker }}) [${{ matrix.batch }}: ${{ matrix.profiles }}]
+    name: "${{ matrix.version }} (${{ matrix.moniker }}) [${{ matrix.batch }}: ${{ matrix.profiles }}]"
     runs-on: yesong-lab
     container:
       image: debian:trixie
